@@ -33,6 +33,12 @@ only if you want it for experiment bookkeeping.
    current data; a wrong expert's a collapses to ~0) and competes in the
    same per-metric CV selection against plain and history models.
    `MetricModelInfo` reports the choice, CV scores, and expert weight a.
+5. **Location priors (piBO)** — `LocationPrior(center={...}, width=0.25)`
+   for "best recipe is probably near X". Native BoTorch
+   PriorGuidedAcquisitionFunction, exponent decays with current-project
+   row count. Tested with MOO: qLogNEHVI + piBO does not support q>1
+   directly (not a sample-reducing acquisition), so the module generates
+   sequentially with neutral fantasy rows in that combination.
 
 Conflicting workbooks: each source is a separate task in the multi-task
 GP; the model learns each source's correlation with the current project

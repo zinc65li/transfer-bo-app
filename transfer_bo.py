@@ -30,6 +30,10 @@ the same building blocks Ax BOTL uses under the hood:
   learnable-weight mean function (y = a * expert(x) + b + residual GP,
   a >= 0 learned from current data, so a wrong expert is down-weighted),
   and CV selection chooses among plain / history / expert models.
+- Location priors (piBO, BoTorch PriorGuidedAcquisitionFunction): expert
+  belief about where the best recipe is, as a Gaussian over parameters,
+  weighting acquisition with an exponent that decays as current-project
+  data accumulates. Complements expert mean priors (performance shape).
 - No current-project data yet: Sobol space-filling candidates.
 - Each task (current / each source) is standardized separately, so
   different test methods with different scale/offset do not contaminate
@@ -44,7 +48,7 @@ import warnings
 from dataclasses import dataclass, field
 
 import torch
-from botorch.acquisition import qLogExpectedImprovement
+from botorch.acquisition import PriorGuidedAcquisitionFunction, qLogExpectedImprovement
 from botorch.acquisition.objective import LinearMCObjective
 from botorch.acquisition.multi_objective import (
     qLogNoisyExpectedHypervolumeImprovement,
@@ -123,6 +127,43 @@ class _ExpertMean(Mean):
 
 
 @dataclass
+class LocationPrior:
+    """Expert belief: best recipe is probably near `center` (raw values).
+
+    width: Gaussian sd in normalized [0,1] parameter units (scalar or
+    per-parameter dict). exponent0: initial piBO weight; effective
+    exponent decays as exponent0 * decay_base ** n_target_rows.
+    A uniform mixture floor keeps every region reachable.
+    """
+
+    center: dict[str, float]
+    width: float | dict[str, float] = 0.25
+    exponent0: float = 1.0
+    decay_base: float = 0.9
+    floor: float = 0.05
+
+
+class _LocationPriorModule(torch.nn.Module):
+    def __init__(self, center_norm, width_norm, floor):
+        super().__init__()
+        self.register_buffer("center", center_norm)
+        self.register_buffer("width", width_norm)
+        self.floor = floor
+
+    def forward(self, X):
+        # X: batch x q x d (union space, maybe + task column last).
+        d = len(self.center)
+        z = (X[..., :d] - self.center) / self.width
+        log_gauss = -0.5 * (z ** 2).sum(dim=-1)
+        # log((1-floor) * exp(log_gauss) + floor), stable enough here
+        return torch.logaddexp(
+            torch.log(torch.tensor(1.0 - self.floor, dtype=torch.double))
+            + log_gauss,
+            torch.log(torch.tensor(self.floor, dtype=torch.double)),
+        )
+
+
+@dataclass
 class MetricModelInfo:
     metric: str
     choice: str  # 'plain' | 'mtgp' | 'mtgp_no_selection' | 'plain_no_history'
@@ -170,6 +211,7 @@ class TransferBO:
         backfill: dict[str, float] | None = None,
         ingredient_params: list[str] | None = None,
         expert_priors: list[ExpertPrior] | None = None,
+        location_prior: LocationPrior | None = None,
         min_target_for_selection: int = 8,
         seed: int = 0,
     ):
@@ -200,6 +242,7 @@ class TransferBO:
             else:
                 self.backfill[p] = 0.5 * (bounds[p][0] + bounds[p][1])
         self.expert_priors = {e.metric: e for e in (expert_priors or [])}
+        self.location_prior = location_prior
         self.min_target_for_selection = min_target_for_selection
         self.seed = seed
 
@@ -380,6 +423,25 @@ class TransferBO:
         if len(target.X) == 0:
             return self._sobol_candidates(q), []
 
+        if self.location_prior is not None and len(objectives) > 1 and q > 1:
+            cands, infos = [], []
+            cur = target
+            for _ in range(q):
+                cand, infos = self.suggest(cur, objectives, constraints, q=1)
+                cands.extend(cand)
+                # Fantasy row: candidate with current best observed values
+                # per metric (neutral placeholder so the next pick differs).
+                new_X = torch.cat([cur.X, torch.tensor(
+                    [[cand[0][p] for p in self.target_params]],
+                    dtype=torch.double)])
+                new_Y = {}
+                for m, y in cur.Y.items():
+                    yy = y[~torch.isnan(y)]
+                    fill = yy.median() if len(yy) else torch.tensor(0.0)
+                    new_Y[m] = torch.cat([y, fill.reshape(1).double()])
+                cur = Dataset(cur.name, cur.param_names, new_X, new_Y)
+            return cands, infos
+
         constraints = constraints or []
         models, infos, mus, sds, task_flags = [], [], [], [], []
         for obj in objectives:
@@ -447,6 +509,7 @@ class TransferBO:
                 model_list, best_f=best_std, sampler=sampler,
                 objective=LinearMCObjective(weights),
                 constraints=acq_constraints or None)
+            acq = self._wrap_location_prior(acq, len(target.X))
             cand, _ = optimize_acqf(acq, bounds=bounds_t, q=q, num_restarts=5,
                                     raw_samples=128, fixed_features=fixed or None)
         else:
@@ -460,10 +523,29 @@ class TransferBO:
                 model=model_list, ref_point=torch.tensor(ref, dtype=torch.double),
                 X_baseline=X_base, sampler=sampler,
                 constraints=acq_constraints or None, prune_baseline=True)
+            acq = self._wrap_location_prior(acq, len(target.X))
             cand, _ = optimize_acqf(acq, bounds=bounds_t, q=q, num_restarts=5,
                                     raw_samples=128, fixed_features=fixed or None)
 
         return [self._denormalize(row[:len(self.all_params)]) for row in cand], infos
+
+    def _wrap_location_prior(self, acq, n_target: int):
+        if self.location_prior is None:
+            return acq
+        lp = self.location_prior
+        center, width = [], []
+        for p in self.all_params:
+            lo, hi = self.bounds[p]
+            c = lp.center.get(p, self.backfill[p])
+            center.append((c - lo) / (hi - lo))
+            w = lp.width[p] if isinstance(lp.width, dict) else lp.width
+            width.append(w)
+        module = _LocationPriorModule(
+            torch.tensor(center, dtype=torch.double),
+            torch.tensor(width, dtype=torch.double), lp.floor)
+        exponent = lp.exponent0 * lp.decay_base ** n_target
+        return PriorGuidedAcquisitionFunction(
+            acq, module, log=True, prior_exponent=exponent)
 
     def _unify_inputs(self, models, task_flags, target, objectives, constraints):
         """If some metric models use a task feature and others do not,

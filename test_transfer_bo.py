@@ -1,7 +1,8 @@
 """Smoke tests: missing metric + different ingredients + conflicting
 sources + MOO + no target data. Run: python test_transfer_bo.py"""
 import torch
-from transfer_bo import Constraint, Dataset, ExpertPrior, Objective, TransferBO
+from transfer_bo import (Constraint, Dataset, ExpertPrior, LocationPrior,
+                         Objective, TransferBO)
 
 torch.manual_seed(0)
 BOUNDS = {p: (0.0, 1.0) for p in ["x1", "x2", "x3", "x4", "x5"]}
@@ -81,6 +82,18 @@ def main():
           "cv plain/expert:", infos[0].cv_rank_corr_plain,
           infos[0].cv_rank_corr_expert)
     assert infos[0].choice == "plain", "misleading expert must be rejected"
+    # 7. Location prior (piBO) with single objective and with MOO.
+    lp = LocationPrior(center={"x1": 0.8, "x2": 0.8, "x3": 0.5, "x4": 0.5},
+                       width=0.25)
+    bo_l = TransferBO(["x1", "x2", "x3", "x4"], BOUNDS, sources=[],
+                      location_prior=lp)
+    cand, _ = bo_l.suggest(target, [Objective("obj1")], q=2)
+    assert len(cand) == 2
+    print("location prior single-obj OK:", cand[0])
+    cand, _ = bo_l.suggest(
+        target, [Objective("obj1"), Objective("obj2", maximize=False)], q=2)
+    assert len(cand) == 2
+    print("location prior MOO OK:", cand[0])
     print("ALL TESTS PASSED")
 
 
