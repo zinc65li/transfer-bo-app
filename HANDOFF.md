@@ -109,6 +109,15 @@ partially self-protect (mean-function weight -> 0; task correlation goes
 negative) but experiments spent in the wrong direction are not recovered;
 model selection prevented the one catastrophic seed (3.31 -> 4.24) at the
 cost of occasionally rejecting helpful history when CV is noisy.
+Expert-prior benchmark (4 seeds, 12 rounds): a fully misleading expert
+was rejected by CV in most rounds and finished at 4.51 vs plain 4.34 --
+the brakes work. A mostly-helpful but imperfect expert (one parameter's
+preference flipped) helped early (round 4: 3.53 vs plain 3.15) but
+finished behind plain (4.01 vs 4.34): CV kept selecting it because it
+predicts well where already sampled, while its wrong detail misleads
+exploration late. Treat expert priors as early-round guidance; consider
+decaying expert influence or requiring a growing CV margin in later
+rounds if late-stage trapping is a concern.
 Benchmark scripts and raw results are in the `benchmark/` folder.
 
 ## Requirements
