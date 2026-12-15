@@ -27,6 +27,12 @@ only if you want it for experiment bookkeeping.
    come back in `MetricModelInfo` — show them in the UI so the user can see
    why history was or was not used for each metric.
 3. **No current-project data** — Sobol space-filling candidates.
+4. **Expert priors** — `ExpertPrior(metric, predict)` where predict maps
+   raw target-parameter values (n, d) to predicted metric values. It
+   enters as a learnable-weight mean function (a >= 0 learned from
+   current data; a wrong expert's a collapses to ~0) and competes in the
+   same per-metric CV selection against plain and history models.
+   `MetricModelInfo` reports the choice, CV scores, and expert weight a.
 
 Conflicting workbooks: each source is a separate task in the multi-task
 GP; the model learns each source's correlation with the current project

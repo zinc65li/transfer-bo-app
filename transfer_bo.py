@@ -26,6 +26,10 @@ the same building blocks Ax BOTL uses under the hood:
   Candidates are generated over current-project parameters only;
   source-only parameters are held fixed at their backfill value.
   ASSUMPTION TO REVIEW: backfill values are a modeling choice, not data.
+- Expert priors: an expert prediction function per metric enters as a
+  learnable-weight mean function (y = a * expert(x) + b + residual GP,
+  a >= 0 learned from current data, so a wrong expert is down-weighted),
+  and CV selection chooses among plain / history / expert models.
 - No current-project data yet: Sobol space-filling candidates.
 - Each task (current / each source) is standardized separately, so
   different test methods with different scale/offset do not contaminate
@@ -49,7 +53,10 @@ from botorch.fit import fit_gpytorch_mll
 from botorch.models import ModelListGP, MultiTaskGP, SingleTaskGP
 from botorch.optim import optimize_acqf
 from botorch.sampling.normal import SobolQMCNormalSampler
+from gpytorch.means import Mean
 from gpytorch.mlls import ExactMarginalLogLikelihood
+from torch.nn import Parameter
+import torch.nn.functional as F
 
 warnings.filterwarnings("ignore")
 torch.set_default_dtype(torch.double)
@@ -81,12 +88,49 @@ class Constraint:
 
 
 @dataclass
+class ExpertPrior:
+    """Expert belief about one metric's performance shape.
+
+    predict: callable taking (n, len(target_params)) raw parameter values
+    and returning (n,) predicted metric values (any scale/offset; it is
+    standardized internally). Must be differentiable w.r.t. its input for
+    acquisition optimization (use torch operations).
+    """
+
+    metric: str
+    predict: object
+    name: str = "expert"
+
+
+class _ExpertMean(Mean):
+    """a * standardized_expert(x) + b, a >= 0 learnable."""
+
+    def __init__(self, predict_raw, mu_e, sd_e):
+        super().__init__()
+        self._predict_raw = predict_raw
+        self.register_buffer("mu_e", torch.tensor(float(mu_e)))
+        self.register_buffer("sd_e", torch.tensor(float(sd_e)))
+        self.raw_a = Parameter(torch.tensor(-0.43))  # softplus -> ~0.5
+        self.b = Parameter(torch.tensor(0.0))
+
+    @property
+    def a(self):
+        return F.softplus(self.raw_a)
+
+    def forward(self, x):
+        pred = self._predict_raw(x)
+        return self.a * (pred - self.mu_e) / self.sd_e + self.b
+
+
+@dataclass
 class MetricModelInfo:
     metric: str
     choice: str  # 'plain' | 'mtgp' | 'mtgp_no_selection' | 'plain_no_history'
     sources_used: list[str] = field(default_factory=list)
     cv_rank_corr_plain: float | None = None
     cv_rank_corr_mtgp: float | None = None
+    cv_rank_corr_expert: float | None = None
+    expert_weight_a: float | None = None
 
 
 def _standardize(y: torch.Tensor) -> tuple[torch.Tensor, float, float]:
@@ -125,6 +169,7 @@ class TransferBO:
         sources: list[Dataset] | None = None,
         backfill: dict[str, float] | None = None,
         ingredient_params: list[str] | None = None,
+        expert_priors: list[ExpertPrior] | None = None,
         min_target_for_selection: int = 8,
         seed: int = 0,
     ):
@@ -154,6 +199,7 @@ class TransferBO:
                 self.backfill[p] = 0.0
             else:
                 self.backfill[p] = 0.5 * (bounds[p][0] + bounds[p][1])
+        self.expert_priors = {e.metric: e for e in (expert_priors or [])}
         self.min_target_for_selection = min_target_for_selection
         self.seed = seed
 
@@ -244,27 +290,71 @@ class TransferBO:
             source_rows.append((X_s, _standardize(sign * y_s)[0]))
             source_names.append(s.name)
 
-        if not source_rows:
+        expert = self.expert_priors.get(metric)
+
+        def expert_gp():
+            # Expert predict() takes raw target-parameter values; model
+            # inputs are normalized union space, so convert inside.
+            def predict_raw(x_norm):
+                # Flatten batch dims so expert.predict always sees (n, d).
+                shape = x_norm.shape[:-1]
+                flat = x_norm.reshape(-1, x_norm.shape[-1])
+                cols = []
+                for j, p in enumerate(self.target_params):
+                    lo, hi = self.bounds[p]
+                    cols.append(lo + flat[:, j] * (hi - lo))
+                pred = expert.predict(torch.stack(cols, dim=-1))
+                return sign * pred.reshape(shape)
+
+            with torch.no_grad():
+                pred_t = predict_raw(X_t)
+            mu_e, sd_e = pred_t.mean().item(), pred_t.std().item()
+            sd_e = sd_e if sd_e > 1e-12 else 1.0
+            mean_mod = _ExpertMean(predict_raw, mu_e, sd_e)
+            model = _fit(SingleTaskGP(X_t, y_t_std.unsqueeze(-1),
+                                      mean_module=mean_mod,
+                                      outcome_transform=None))
+            return model, float(mean_mod.a.detach())
+
+        if not source_rows and expert is None:
             info = MetricModelInfo(metric, "plain_no_history")
             return self._plain_gp(X_t, y_t_std), info, mu, sd, False
 
         if len(X_t) < self.min_target_for_selection:
-            # Too little current data to judge history: borrow, but flag it.
-            model, _, _ = self._mtgp(X_t, y_t_std, source_rows)
-            info = MetricModelInfo(metric, "mtgp_no_selection", source_names)
-            return model, info, mu, sd, True
+            # Too little current data to judge: borrow, but flag it.
+            # History preferred over expert when both exist (data > opinion).
+            if source_rows:
+                model, _, _ = self._mtgp(X_t, y_t_std, source_rows)
+                info = MetricModelInfo(metric, "mtgp_no_selection", source_names)
+                return model, info, mu, sd, True
+            model, a = expert_gp()
+            info = MetricModelInfo(metric, "expert_no_selection",
+                                   expert_weight_a=a)
+            return model, info, mu, sd, False
 
+        candidates = []  # (cv_score, choice, model, uses_task, expert_a)
         plain = self._plain_gp(X_t, y_t_std)
-        mtgp, Xall, Yall = self._mtgp(X_t, y_t_std, source_rows)
         s_plain = self._loo_rank_corr_plain(plain, X_t, y_t_std)
-        s_mtgp = self._loo_rank_corr_mtgp(mtgp, Xall, Yall, len(X_t), y_t_std)
-        if s_mtgp >= s_plain:
-            info = MetricModelInfo(metric, "mtgp", source_names, s_plain, s_mtgp)
-            return mtgp, info, mu, sd, True
-        info = MetricModelInfo(metric, "plain", source_names, s_plain, s_mtgp)
-        return plain, info, mu, sd, False
+        candidates.append((s_plain, "plain", plain, False, None))
+        s_mtgp = s_expert = None
+        if source_rows:
+            mtgp, Xall, Yall = self._mtgp(X_t, y_t_std, source_rows)
+            s_mtgp = self._loo_rank_corr_mtgp(mtgp, Xall, Yall, len(X_t), y_t_std)
+            candidates.append((s_mtgp, "mtgp", mtgp, True, None))
+        if expert is not None:
+            emodel, a = expert_gp()
+            s_expert = self._loo_rank_corr_plain(emodel, X_t, y_t_std)
+            candidates.append((s_expert, "expert", emodel, False, a))
 
-    # ---------- candidate generation ----------
+        # Plain wins ties: borrow only when CV says it actually helps.
+        # (A wrong expert also self-protects via a -> 0, degenerating to
+        # plain; tie-breaking to plain keeps the reported choice honest.)
+        candidates.sort(key=lambda c: (c[0], c[1] == "plain"))
+        _, choice, model, uses_task, a = candidates[-1]
+        info = MetricModelInfo(metric, choice, source_names, s_plain, s_mtgp,
+                               s_expert, a)
+        return model, info, mu, sd, uses_task
+
     def _sobol_candidates(self, q: int) -> list[dict[str, float]]:
         from torch.quasirandom import SobolEngine
 

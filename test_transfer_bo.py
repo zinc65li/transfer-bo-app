@@ -1,7 +1,7 @@
 """Smoke tests: missing metric + different ingredients + conflicting
 sources + MOO + no target data. Run: python test_transfer_bo.py"""
 import torch
-from transfer_bo import Constraint, Dataset, Objective, TransferBO
+from transfer_bo import Constraint, Dataset, ExpertPrior, Objective, TransferBO
 
 torch.manual_seed(0)
 BOUNDS = {p: (0.0, 1.0) for p in ["x1", "x2", "x3", "x4", "x5"]}
@@ -63,6 +63,24 @@ def main():
     cand, infos = bo.suggest(empty, [Objective("obj1")], q=3)
     assert len(cand) == 3 and infos == []
     print("sobol OK:", cand[0])
+    # 5. Helpful expert: predicts obj1 shape correctly.
+    bo_e = TransferBO(["x1", "x2", "x3", "x4"], BOUNDS, sources=[],
+                      expert_priors=[ExpertPrior(
+                          "obj1", lambda X: X[:, 0] + X[:, 1], name="good")])
+    cand, infos = bo_e.suggest(target, [Objective("obj1")], q=1)
+    print("helpful expert:", infos[0].choice, "a=", infos[0].expert_weight_a,
+          "cv plain/expert:", infos[0].cv_rank_corr_plain,
+          infos[0].cv_rank_corr_expert)
+
+    # 6. Misleading expert: predicts obj1 exactly backwards.
+    bo_m = TransferBO(["x1", "x2", "x3", "x4"], BOUNDS, sources=[],
+                      expert_priors=[ExpertPrior(
+                          "obj1", lambda X: -(X[:, 0] + X[:, 1]), name="bad")])
+    cand, infos = bo_m.suggest(target, [Objective("obj1")], q=1)
+    print("misleading expert:", infos[0].choice, "a=", infos[0].expert_weight_a,
+          "cv plain/expert:", infos[0].cv_rank_corr_plain,
+          infos[0].cv_rank_corr_expert)
+    assert infos[0].choice == "plain", "misleading expert must be rejected"
     print("ALL TESTS PASSED")
 
 
