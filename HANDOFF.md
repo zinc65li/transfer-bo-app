@@ -133,3 +133,27 @@ pip install torch botorch gpytorch
 ```
 Tested with botorch 0.18.1 / gpytorch 1.15.2 / ax-platform 1.3.1 present
 but unused. `python test_transfer_bo.py` must pass before app work starts.
+
+## Intermediate-chain modeling (chain_bo.py)
+
+For the common situation where many intermediate measurements exist
+(e.g. emulsion particle size, DMA modulus features) but their link to
+final performance (dirt pickup, scratch resistance) is unknown:
+
+    from chain_bo import ChainBO
+    bo = ChainBO(target_params, bounds,
+                 intermediates=["particle_size", "modulus"])
+    cand, info = bo.suggest(target, "scratch", sources=[hist], q=2)
+
+Stage-1 GPs (inputs -> each intermediate) train on every record that
+measured that intermediate, including historical records with no final
+performance. Stage-2 GP ((intermediates, inputs) -> final) trains on
+paired records only; the direct input path is kept. Candidates are
+chosen by Monte Carlo expected improvement with uncertainty propagated
+through both stages. Relationships do not need to be known in advance.
+Preconditions and limits are documented at the top of chain_bo.py --
+in particular: paired records are essential, curve measurements must
+be reduced to features first, and the synthetic gain (benchmark/
+run_chain.py: ~4 rounds to reach direct modeling's 12-round level)
+must be validated by backtesting on real historical data before
+trusting the magnitude.
