@@ -32,7 +32,9 @@ def make_sources():
 
 def main():
     target, sources = make_target(), make_sources()
-    bo = TransferBO(["x1", "x2", "x3", "x4"], BOUNDS, sources=sources)
+    bo = TransferBO(["x1", "x2", "x3", "x4"], BOUNDS, sources=sources,
+                    ingredient_params=["x1", "x2", "x3", "x4", "x5"])
+    assert bo.backfill["x5"] == 0.0  # absent ingredient = 0, not midpoint
 
     # 1. Single objective, history missing obj2/tracked in source A.
     cand, infos = bo.suggest(target, [Objective("obj1")], q=2)

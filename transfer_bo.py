@@ -17,8 +17,12 @@ the same building blocks Ax BOTL uses under the hood:
   (multi-task GP)" is chosen by leave-one-out CV rank correlation on the
   current-project data. Different metrics can make different choices.
 - Different ingredients: models live in the union parameter space.
-  Parameters a dataset does not have are filled with a backfill value
-  (default: midpoint of bounds; pass status-quo values when known).
+  Parameters a dataset does not have are filled with a backfill value.
+  For formulation ingredients, absent means truly 0 -- list them in
+  `ingredient_params` and they backfill to 0 (bounds must include 0).
+  Midpoint backfill is only for parameters that existed but were not
+  recorded (e.g. an unlogged process temperature); pass status-quo
+  values via `backfill=` when known.
   Candidates are generated over current-project parameters only;
   source-only parameters are held fixed at their backfill value.
   ASSUMPTION TO REVIEW: backfill values are a modeling choice, not data.
@@ -120,6 +124,7 @@ class TransferBO:
         bounds: dict[str, tuple[float, float]],
         sources: list[Dataset] | None = None,
         backfill: dict[str, float] | None = None,
+        ingredient_params: list[str] | None = None,
         min_target_for_selection: int = 8,
         seed: int = 0,
     ):
@@ -136,10 +141,19 @@ class TransferBO:
         for p in self.all_params:
             if p not in bounds:
                 raise ValueError(f"missing bounds for parameter {p!r}")
-        self.backfill = {
-            p: (backfill or {}).get(p, 0.5 * (bounds[p][0] + bounds[p][1]))
-            for p in self.all_params
-        }
+        ingredients = set(ingredient_params or [])
+        self.backfill = {}
+        for p in self.all_params:
+            if backfill and p in backfill:
+                self.backfill[p] = backfill[p]
+            elif p in ingredients:
+                if bounds[p][0] > 0.0:
+                    raise ValueError(
+                        f"ingredient {p!r} bounds {bounds[p]} exclude 0; "
+                        "absent ingredient means 0, so bounds must include 0")
+                self.backfill[p] = 0.0
+            else:
+                self.backfill[p] = 0.5 * (bounds[p][0] + bounds[p][1])
         self.min_target_for_selection = min_target_for_selection
         self.seed = seed
 

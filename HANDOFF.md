@@ -34,9 +34,11 @@ and down-weights conflicting ones. If the combined history still hurts CV,
 selection falls back to current-only for that metric.
 
 Different ingredients: models live in the union parameter space.
-Parameters a workbook lacks are filled with a backfill value (default
-bounds midpoint; pass status-quo recipe values via `backfill=` when
-known). Candidates cover current-project parameters only; source-only
+Parameters a workbook lacks are filled with a backfill value. For
+formulation ingredients, absent means truly 0: list them in
+`ingredient_params=[...]` and they backfill to 0 (their bounds must
+include 0). Midpoint backfill is only for parameters that existed but
+were not recorded. Pass status-quo values via `backfill=` when known. Candidates cover current-project parameters only; source-only
 parameters are held fixed at backfill during acquisition optimization.
 
 ## Adapting to real workbooks
@@ -52,6 +54,7 @@ bo = TransferBO(
     bounds={p: (lo, hi) for p in ...},   # must cover source-only params too
     sources=sources,
     backfill={...},                      # optional status-quo values
+    ingredient_params=[...],             # absent ingredient = 0, not midpoint
 )
 candidates, infos = bo.suggest(
     target=current_dataset,
@@ -64,8 +67,10 @@ candidates, infos = bo.suggest(
 
 ## Assumptions flagged for review (assistant-added defaults)
 
-- Backfill = bounds midpoint unless supplied. This is a modeling choice,
-  not data; status-quo values are better when available.
+- Backfill: ingredients listed in `ingredient_params` backfill to 0
+  (absent from a recipe means 0, not unknown); other parameters backfill
+  to bounds midpoint unless supplied. Midpoint is a modeling choice, not
+  data; status-quo values are better when available.
 - Model selection needs >= 8 current-project rows for that metric
   (`min_target_for_selection`); below that, history is borrowed without a
   CV check and flagged `mtgp_no_selection` in the info.
